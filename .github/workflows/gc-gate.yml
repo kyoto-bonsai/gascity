@@ -1,0 +1,323 @@
+# gc-proof: the gc-contrib pre-validation proof route. Runs the owner's planned command list
+# (base+test-only red, or candidate green) on head_sha with pinned toolchains and publishes one gc-proof-receipt.
+# Evidence only: it is not the gate, and its receipts never count as a gate receipt. Dispatched only; no secrets.
+name: gc-proof
+run-name: "proof ${{ inputs.run_key }}"
+on:
+  workflow_dispatch:
+    inputs:
+      mode: { required: true, type: string }
+      head_sha: { required: true, type: string }
+      base_sha: { required: true, type: string }
+      upstream_sha: { required: true, type: string }
+      patch_sha256: { required: true, type: string }
+      run_key: { required: true, type: string }
+      toolchain: { required: true, type: string }
+      plan_b64: { required: true, type: string }
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04 # explicit image, never a floating label (same comment as gc-gate.yml)
+    timeout-minutes: 150
+    steps:
+      - name: validate inputs
+        id: start
+        env:
+          MODE: ${{ inputs.mode }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+          PATCH_SHA256: ${{ inputs.patch_sha256 }}
+          RUN_KEY: ${{ inputs.run_key }}
+          TOOLCHAIN: ${{ inputs.toolchain }}
+          PLAN_B64: ${{ inputs.plan_b64 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, re, sys
+          def fail(m): print(f"::error::{m}", file=sys.stderr); sys.exit(2)
+          def _nd(p):
+              d = {}
+              for k, v in p:
+                  if k in d: fail(f"dup {k!r}")
+                  d[k] = v
+              return d
+          try:
+              mode = os.environ.get("MODE", "")
+              if mode not in ("red", "green"): fail("mode")
+              v_re, s_re, h_re = r"^[0-9]+\.[0-9]+(\.[0-9]+)?$", r"^[0-9a-f]{64}$", r"^[0-9a-f]{40}$"
+              if any(not re.fullmatch(h_re, os.environ.get(k, "")) for k in ("HEAD_SHA", "BASE_SHA", "UPSTREAM_SHA")) or not re.fullmatch(s_re, os.environ.get("PATCH_SHA256", "")) or not re.fullmatch(r"^[0-9a-f]{12}-[0-9]{10}$", os.environ.get("RUN_KEY", "")): fail("sha/key")
+              tc = json.loads(os.environ.get("TOOLCHAIN", ""), object_pairs_hook=_nd)
+              if not isinstance(tc, dict) or set(tc.keys()) != {"go_version", "go_zip_sha256", "go_bin_sha256", "golangci_version", "golangci_bin_sha256"}: fail("tc keys")
+              if not (re.fullmatch(v_re, tc["go_version"]) and re.fullmatch(s_re, tc["go_zip_sha256"]) and re.fullmatch(s_re, tc["go_bin_sha256"])): fail("tc go")
+              if (mode == "red" and (tc["golangci_version"] != "" or tc["golangci_bin_sha256"] != "")) or (mode == "green" and not (re.fullmatch(v_re, tc["golangci_version"]) and re.fullmatch(s_re, tc["golangci_bin_sha256"]))): fail("tc golangci")
+              plan = json.loads(base64.b64decode(os.environ.get("PLAN_B64", "").encode("ascii"), validate=True).decode("utf-8"), object_pairs_hook=_nd)
+              if not isinstance(plan, dict) or set(plan.keys()) != {"schema", "mode", "commands", "storeclass"} or plan["schema"] != "gc-proof-plan/1" or plan["mode"] != mode: fail("plan")
+              sc, cmds = plan["storeclass"], plan["commands"]
+              if sc is not None and (not isinstance(sc, dict) or set(sc.keys()) != {"ref", "driver_b64"} or not re.fullmatch(h_re, sc["ref"]) or not isinstance(sc["driver_b64"], str)): fail("sc")
+              if not isinstance(cmds, list) or not (1 <= len(cmds) <= 40): fail("cmds")
+              ROLES, POL = {"test", "golangci_version", "go_version", "go_list", "fmt", "lint", "vet", "storeclass_build", "storeclass_vet", "storeclass_census", "lint_post_status", "repo_release_dist_ignore", "repo_routed_test_rows", "repo_split_topology_rows", "repo_residency_boundary", "generate", "generate_status"}, {"GOFLAGS", "GOTOOLCHAIN", "GOWORK", "GOENV", "GOMAXPROCS", "GOMEMLIMIT", "GOCACHE", "GOLANGCI_LINT_CACHE", "GOMODCACHE", "PATH"}
+              MAKES, tok_re, env_re, roles = {"check-release-dist-ignore", "check-routed-test-rows", "check-split-topology-rows", "check-residency-boundary"}, r"^[A-Za-z0-9_./=:$^()|,+@-]{1,300}$", r"^[A-Z][A-Z0-9_]{0,40}$", []
+              for c in cmds:
+                  if not isinstance(c, dict) or set(c.keys()) != {"role", "argv", "cwd", "env", "timeout_s"}: fail("cmd keys")
+                  r, av, cwd, ce, to_s = c["role"], c["argv"], c["cwd"], c["env"], c["timeout_s"]
+                  if r not in ROLES or cwd not in ("$SCRATCH", "$SC/tools/nogo") or type(to_s) is not int or not (1 <= to_s <= 7200): fail("cmd fields")
+                  roles.append(r)
+                  if not isinstance(av, list) or not (1 <= len(av) <= 200) or not all(isinstance(t, str) and re.fullmatch(tok_re, t) for t in av): fail("argv")
+                  if av[0] not in ("$GO", "$GOLANGCI", "$SC/bin/storeclass-baseline", "make", "git"): fail("argv[0]")
+                  if (av[0] == "make" and (len(av) != 2 or av[1] not in MAKES)) or (av[0] == "git" and av != ["git", "status", "--porcelain"]) or (mode == "red" and "$GOLANGCI" in av[0]): fail("argv check")
+                  if not isinstance(ce, dict) or any(k in POL or not re.fullmatch(env_re, k) or not (isinstance(v, str) and re.fullmatch(tok_re, v)) for k, v in ce.items()): fail("cmd env")
+              if len(roles) != len(set(roles)) or (mode == "red" and roles != ["test"]) or (any(r.startswith("storeclass_") for r in roles) != (sc is not None)): fail("roles")
+              with open(os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "plan.json"), "w", encoding="utf-8") as f: json.dump(plan, f)
+          except Exception as err: fail(str(err))
+          PY
+          START_EPOCH=$(date +%s); STARTED_AT=$(date -u +%FT%TZ); DISK_START=$(df -B1 --output=avail / | tail -1 | tr -d ' ')
+          { echo "start_epoch=$START_EPOCH"; echo "started_at=$STARTED_AT"; echo "disk_start=$DISK_START"; } >> "$GITHUB_OUTPUT"
+
+      - name: actions/checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ inputs.head_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: verify base and patch
+        id: verify
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+          PATCH_SHA: ${{ inputs.patch_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          git fetch --no-tags --filter=blob:none https://github.com/gastownhall/gascity.git "$BASE_SHA" "$UPSTREAM_SHA"
+          if ! git merge-base --is-ancestor "$BASE_SHA" "$UPSTREAM_SHA"; then
+            echo "::error::base not upstream"; echo "GATE_PRE_FAIL=base_not_upstream" >> "$GITHUB_ENV"; exit 0
+          fi
+          if ! git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"; then
+            echo "::error::base not ancestor"; echo "GATE_PRE_FAIL=base_not_ancestor" >> "$GITHUB_ENV"; exit 0
+          fi
+          RUNNER_PATCH=$(git diff --binary --full-index --no-renames --no-ext-diff --no-textconv --no-color -U3 "$BASE_SHA" "$HEAD_SHA" | sha256sum | cut -d' ' -f1)
+          echo "patch_sha_runner=$RUNNER_PATCH" >> "$GITHUB_OUTPUT"
+          if [ "$RUNNER_PATCH" != "$PATCH_SHA" ]; then
+            echo "::error::patch mismatch"; echo "GATE_PRE_FAIL=patch_mismatch" >> "$GITHUB_ENV"; exit 0
+          fi
+
+      - name: toolchain
+        id: tc
+        if: env.GATE_PRE_FAIL == ''
+        env:
+          MODE: ${{ inputs.mode }}
+          TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, io, json, os, subprocess, sys, tarfile, time, urllib.request, zipfile
+          phase, rtemp = "go", os.environ.get("RUNNER_TEMP", "/tmp")
+          def pre_fail(what):
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f: f.write(f"GATE_PRE_FAIL=toolchain_{what}\n")
+              print(f"::error::toolchain failure: toolchain_{what}"); sys.exit(0)
+          def fetch(url):
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=300) as r: return r.read()
+                  except Exception:
+                      if i == 2: raise
+                      time.sleep(2)
+          try:
+              mode, tc = os.environ["MODE"], json.loads(os.environ["TOOLCHAIN"])
+              mod = f"v0.0.1-go{tc['go_version']}.linux-amd64"
+              gz = fetch(f"https://proxy.golang.org/golang.org/toolchain/@v/{mod}.zip")
+              if hashlib.sha256(gz).hexdigest() != tc["go_zip_sha256"]: pre_fail("go")
+              gdir = os.path.join(rtemp, "gotc")
+              with zipfile.ZipFile(io.BytesIO(gz)) as zf:
+                  if any(os.path.isabs(n) or ".." in n.replace("\\", "/").split("/") for n in zf.namelist()): pre_fail("go")
+                  zf.extractall(gdir)
+              groot = os.path.join(rtemp, "goroot")
+              os.rename(os.path.join(gdir, "golang.org", "toolchain@" + mod), groot)
+              gbin = os.path.join(groot, "bin", "go")
+              if not os.path.isfile(gbin) or hashlib.sha256(open(gbin, "rb").read()).hexdigest() != tc["go_bin_sha256"]: pre_fail("go")
+              os.chmod(gbin, 0o755)
+              for p in [os.path.join(groot, "bin", "gofmt")] + [os.path.join(r, f) for r, _, fs in os.walk(os.path.join(groot, "pkg", "tool")) for f in fs]:
+                  if os.path.isfile(p): os.chmod(p, 0o755)
+              phase = "golangci"
+              cbin, ctgz_sha, cbin_sha = None, None, None
+              if mode == "green":
+                  cv = tc["golangci_version"]
+                  ctgz = fetch(f"https://github.com/golangci/golangci-lint/releases/download/v{cv}/golangci-lint-{cv}-linux-amd64.tar.gz")
+                  ctgz_sha = hashlib.sha256(ctgz).hexdigest()
+                  mname, cdir = f"golangci-lint-{cv}-linux-amd64/golangci-lint", os.path.join(rtemp, "golangci")
+                  with tarfile.open(fileobj=io.BytesIO(ctgz), mode="r:gz") as tf: tf.extract(tf.getmember(mname), cdir, filter="data")
+                  cbin = os.path.join(cdir, mname)
+                  if not os.path.isfile(cbin): pre_fail("golangci")
+                  cbin_sha = hashlib.sha256(open(cbin, "rb").read()).hexdigest()
+                  if cbin_sha != tc["golangci_bin_sha256"]: pre_fail("golangci")
+                  os.chmod(cbin, 0o755)
+              phase = "storeclass"
+              sc_dir, plan = None, json.load(open(os.path.join(rtemp, "plan.json"), encoding="utf-8"))
+              if mode == "green" and plan.get("storeclass") is not None:
+                  sc = plan["storeclass"]
+                  sc_dir = os.path.join(rtemp, "sc")
+                  res = subprocess.run(["git", "-C", os.environ.get("GITHUB_WORKSPACE", "."), "archive", "--format=tar", sc["ref"], "tools/nogo"], capture_output=True)
+                  if res.returncode != 0: pre_fail("storeclass")
+                  with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:") as tf: tf.extractall(sc_dir, filter="data")
+                  gcc_dir = os.path.join(sc_dir, "tools", "nogo", "cmd", "gccstoreclass")
+                  if os.path.lexists(gcc_dir): pre_fail("storeclass")
+                  os.makedirs(gcc_dir)
+                  with open(os.path.join(gcc_dir, "main.go"), "wb") as f: f.write(base64.b64decode(sc["driver_b64"], validate=True))
+                  if not os.path.isfile(os.path.join(sc_dir, "tools", "nogo", "analyzers", "storeclass", "baseline.txt")): pre_fail("storeclass")
+                  os.makedirs(os.path.join(sc_dir, "bin"), exist_ok=True)
+              tc_out = {"go_bin": gbin, "go_zip_sha256_observed": hashlib.sha256(gz).hexdigest(), "go_bin_sha256_observed": hashlib.sha256(open(gbin, "rb").read()).hexdigest(), "golangci_bin": cbin, "golangci_tgz_sha256_observed": ctgz_sha, "golangci_bin_sha256_observed": cbin_sha, "sc_dir": sc_dir}
+              json.dump(tc_out, open(os.path.join(rtemp, "toolchain.json"), "w", encoding="utf-8"))
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f: f.write(f"GO_BIN={gbin}\nGOLANGCI_BIN={cbin or ''}\nSC_DIR={sc_dir or ''}\n")
+          except Exception: pre_fail(phase)
+          PY
+
+      - name: run plan
+        id: run
+        if: env.GATE_PRE_FAIL == ''
+        timeout-minutes: 130
+        run: |
+          set -o pipefail
+          rc=0
+          stop=$(openssl rand -hex 16)
+          echo "::stop-commands::$stop"
+          python3 - <<'PY' || rc=$?
+          import base64, hashlib, json, os, re, subprocess, sys, time
+          rtemp = os.environ.get("RUNNER_TEMP", "/tmp")
+          plan = json.load(open(os.path.join(rtemp, "plan.json"), encoding="utf-8"))
+          DROPPED_EXACT = {"GOROOT", "GOEXPERIMENT", "GOTOOLDIR", "GOFLAGS", "GOWORK", "GOENV", "ACTIONS_RUNTIME_URL", "ACTIONS_CACHE_URL", "ACTIONS_ID_TOKEN_REQUEST_URL"}
+          SUBSTRS, dropped_names, child_env = ("TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL", "API_KEY"), [], {}
+          for k, v in os.environ.items():
+              if k.startswith("GC_") or k.startswith("BD_") or any(s in k.upper() for s in SUBSTRS) or k in DROPPED_EXACT: dropped_names.append(k)
+              else: child_env[k] = v
+          dropped_names.sort()
+          cdir = os.path.join(rtemp, "cache")
+          gc, glc, gmc = os.path.join(cdir, "go-build"), os.path.join(cdir, "golangci"), os.path.join(cdir, "go-mod")
+          for d in (gc, glc, gmc): os.makedirs(d, exist_ok=True)
+          gbin, gdir = os.environ.get("GO_BIN", ""), os.path.dirname(os.environ.get("GO_BIN", ""))
+          pol_set = {"GOFLAGS": "-mod=readonly", "GOTOOLCHAIN": "local", "GOWORK": "off", "GOENV": "off", "GOMAXPROCS": "3", "GOMEMLIMIT": "6GiB", "GOCACHE": gc, "GOLANGCI_LINT_CACHE": glc, "GOMODCACHE": gmc, "PATH": f"{gdir}:{child_env.get('PATH', '')}" if gdir else child_env.get("PATH", "")}
+          child_env.update(pol_set)
+          env_policy = dict(pol_set, dropped_keys=dropped_names)
+          smap = {"SCRATCH": os.environ.get("GITHUB_WORKSPACE", os.getcwd()), "GO": gbin, "GOLANGCI": os.environ.get("GOLANGCI_BIN", ""), "SC": os.environ.get("SC_DIR", "")}
+          def subst(s):
+              res = re.sub(r"\$(GOLANGCI|SCRATCH|GO|SC)(?=/|$)", lambda m: smap[m.group(1)], s)
+              return None if re.search(r"\$[A-Za-z_{]", res) else res
+          records, sc_bins, sc_fail = [], None, False
+          for cmd in plan["commands"]:
+              role = cmd["role"]
+              if sc_fail and role in ("storeclass_vet", "storeclass_census"):
+                  records.append({"role": role, "skipped": "storeclass_build failed"}); print(f"proof-cmd {role} skipped"); continue
+              sav, scwd = [subst(t) for t in cmd["argv"]], subst(cmd["cwd"])
+              senv = {k: subst(v) for k, v in cmd["env"].items()}
+              if any(t is None for t in sav) or scwd is None or any(v is None for v in senv.values()):
+                  err = b"unknown placeholder\n"
+                  records.append({"role": role, "argv": cmd["argv"], "cwd": cmd["cwd"], "env": cmd["env"], "rc": 127, "timed_out": False, "duration_s": 0.0, "stdout_b64": "", "stderr_b64": base64.b64encode(err).decode("ascii"), "stdout_sha256": hashlib.sha256(b"").hexdigest(), "stderr_sha256": hashlib.sha256(err).hexdigest()})
+                  print(f"proof-cmd {role} rc=127 s=0.0"); break
+              renv = dict(child_env, **senv)
+              t0, timed_out, out_b, err_b, rc = time.monotonic(), False, b"", b"", 127
+              try:
+                  res = subprocess.run(sav, cwd=scwd, env=renv, capture_output=True, timeout=cmd["timeout_s"], stdin=subprocess.DEVNULL)
+                  rc, out_b, err_b = res.returncode, res.stdout or b"", res.stderr or b""
+              except subprocess.TimeoutExpired as e: rc, timed_out, out_b, err_b = 124, True, e.stdout or b"", e.stderr or b""
+              except OSError as e: rc, err_b = 127, str(e).encode("utf-8")
+              dur = round(time.monotonic() - t0, 3)
+              records.append({"role": role, "argv": cmd["argv"], "cwd": cmd["cwd"], "env": cmd["env"], "rc": rc, "timed_out": timed_out, "duration_s": dur, "stdout_b64": base64.b64encode(out_b).decode("ascii"), "stderr_b64": base64.b64encode(err_b).decode("ascii"), "stdout_sha256": hashlib.sha256(out_b).hexdigest(), "stderr_sha256": hashlib.sha256(err_b).hexdigest()})
+              print(f"proof-cmd {role} rc={rc} s={dur}")
+              if role == "storeclass_build":
+                  bdir = os.path.join(smap["SC"], "bin") if smap["SC"] else ""
+                  def is_x(n): p = os.path.join(bdir, n); return os.path.isfile(p) and os.access(p, os.X_OK)
+                  sc_bins = {"storeclass-baseline": is_x("storeclass-baseline"), "gccstoreclass": is_x("gccstoreclass")}
+                  if rc != 0: sc_fail = True
+          json.dump({"records": records, "sc_bins": sc_bins, "env_policy": env_policy}, open(os.path.join(rtemp, "proof-records.json"), "w", encoding="utf-8"))
+          sys.exit(0)
+          PY
+          echo "::$stop::"
+          echo "PROOF_RC=$rc" >> "$GITHUB_ENV"
+
+      - name: proof receipt
+        if: always()
+        timeout-minutes: 10
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+          PATCH_SHA: ${{ inputs.patch_sha256 }}
+          RUN_KEY: ${{ inputs.run_key }}
+          MODE: ${{ inputs.mode }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SERVER: ${{ github.server_url }}
+          WF_SHA: ${{ github.workflow_sha }}
+          START_EPOCH: ${{ steps.start.outputs.start_epoch }}
+          STARTED_AT: ${{ steps.start.outputs.started_at }}
+          PATCH_SHA_RUNNER: ${{ steps.verify.outputs.patch_sha_runner }}
+          TOOLCHAIN_INPUT: ${{ inputs.toolchain }}
+          PLAN_B64: ${{ inputs.plan_b64 }}
+        run: |
+          ulimit -v 2097152
+          python3 - <<'PY'
+          import base64, hashlib, json, os, sys, time
+          from datetime import datetime, timezone
+          def _nd(p):
+              d = {}
+              for k, v in p:
+                  if k in d: raise ValueError(f"dup {k!r}")
+                  d[k] = v
+              return d
+          rtemp, env = os.environ.get("RUNNER_TEMP", "/tmp"), os.environ
+          head_sha, base_sha, up_sha = env.get("HEAD_SHA", ""), env.get("BASE_SHA", ""), env.get("UPSTREAM_SHA", "")
+          patch_sha, patch_sha_runner = env.get("PATCH_SHA", ""), env.get("PATCH_SHA_RUNNER") or None
+          run_key, mode, repo = env.get("RUN_KEY", ""), env.get("MODE", ""), env.get("REPO", "")
+          run_id, run_attempt = int(env.get("RUN_ID", "0")), int(env.get("RUN_ATTEMPT", "1"))
+          server, wf_sha = env.get("SERVER", "https://github.com"), env.get("WF_SHA", "")
+          se_str = env.get("START_EPOCH", "0")
+          duration_s, started_at, finished_at = int(time.time()) - (int(se_str) if se_str.isdigit() else int(time.time())), env.get("STARTED_AT", ""), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          pre_fail, prc = env.get("GATE_PRE_FAIL") or None, env.get("PROOF_RC")
+          proof_rc = int(prc) if prc is not None and prc != "" and (prc.isdigit() or prc.startswith("-") and prc[1:].isdigit()) else None
+          try: plan_sha256 = hashlib.sha256(base64.b64decode(env.get("PLAN_B64", "").encode("ascii"), validate=True)).hexdigest()
+          except Exception: plan_sha256 = ""
+          try: tc_input = json.loads(env.get("TOOLCHAIN_INPUT", "{}"), object_pairs_hook=_nd)
+          except Exception: tc_input = None
+          tc_data = json.load(open(os.path.join(rtemp, "toolchain.json"), encoding="utf-8")) if os.path.isfile(os.path.join(rtemp, "toolchain.json")) else None
+          records, sc_bins, env_policy, rf = [], None, None, os.path.join(rtemp, "proof-records.json")
+          if os.path.isfile(rf):
+              rd = json.load(open(rf, encoding="utf-8"))
+              records, sc_bins, env_policy = rd.get("records") or [], rd.get("sc_bins"), rd.get("env_policy")
+          elif not pre_fail: pre_fail = "run_missing"
+          receipt = {
+              "schema": "gc-proof-run/1", "mode": mode, "repo": repo, "run_key": run_key,
+              "head_sha": head_sha, "base_sha": base_sha, "upstream_sha": up_sha,
+              "patch_sha256": patch_sha, "patch_sha256_runner": patch_sha_runner,
+              "plan_sha256": plan_sha256, "toolchain_input": tc_input, "toolchain": tc_data,
+              "pre_fail": pre_fail, "proof_rc": proof_rc, "records": records, "sc_bins": sc_bins, "env_policy": env_policy,
+              "runner": {"image_os": env.get("ImageOS"), "image_version": env.get("ImageVersion"),
+                         "runner_os": env.get("RUNNER_OS"), "runner_arch": env.get("RUNNER_ARCH"), "labels": ["ubuntu-24.04"]},
+              "run_id": run_id, "run_attempt": run_attempt, "run_url": f"{server}/{repo}/actions/runs/{run_id}",
+              "workflow_sha": wf_sha, "started_at": started_at, "finished_at": finished_at, "duration_s": duration_s,
+          }
+          rbytes = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          if len(rbytes) > 1048576: raise SystemExit("oversize")
+          rb64 = base64.b64encode(rbytes).decode("ascii")
+          if len(rb64) < 4096:
+              print(f"::notice title=gc-proof-receipt::{rb64}")
+          else:
+              chunk, parts = 3000, (len(rb64) + 2999) // 3000
+              for i in range(1, parts + 1):
+                  print(f"gc-proof-receipt-part {i}/{parts} {rb64[(i - 1) * chunk : i * chunk]}")
+              m = {"bytes": len(rbytes), "parts": parts, "run_attempt": run_attempt, "run_id": run_id,
+                   "run_key": run_key, "sha256": hashlib.sha256(rbytes).hexdigest(),
+                   "transport": "gc-gate-log-v1", "workflow_sha": wf_sha}
+              print(f"::notice title=gc-proof-receipt::{base64.b64encode(json.dumps(m, sort_keys=True, separators=(',', ':')).encode('utf-8')).decode('ascii')}")
+          PY
+
+      - name: result
+        if: always()
+        run: |
+          if [ -n "$GATE_PRE_FAIL" ]; then exit 1; fi; exit 0
