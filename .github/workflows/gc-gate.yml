@@ -1,0 +1,387 @@
+# gc-hostrows: the gc-contrib hosted-runner row route. Runs a named command list on one exact commit on a GitHub-hosted
+# native Windows runner, or (Beads only) the flake on hosted Linux, and publishes one gc-hostrow-receipt.
+# Evidence only: it is not the gate, and its receipts never count as a gate receipt. Dispatched only; no secrets.
+name: gc-hostrows
+run-name: "hostrow ${{ inputs.run_key }}"
+on:
+  workflow_dispatch:
+    inputs:
+      lane: { required: true, type: string }
+      head_sha: { required: true, type: string }
+      base_sha: { required: true, type: string }
+      upstream_sha: { required: true, type: string }
+      patch_sha256: { required: true, type: string }
+      run_key: { required: true, type: string }
+      toolchain: { required: true, type: string }
+      plan_b64: { required: true, type: string }
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  hostrow:
+    # explicit images, never a floating label; an unknown lane lands on Linux and the first step refuses it
+    runs-on: ${{ inputs.lane == 'windows' && 'windows-2025' || 'ubuntu-24.04' }}
+    timeout-minutes: 100
+    env:
+      LANE: ${{ inputs.lane }}
+      PY: ${{ inputs.lane == 'windows' && 'python' || 'python3' }}
+    steps:
+      - name: validate inputs
+        id: start
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+          PATCH_SHA256: ${{ inputs.patch_sha256 }}
+          RUN_KEY: ${{ inputs.run_key }}
+          TOOLCHAIN: ${{ inputs.toolchain }}
+          PLAN_B64: ${{ inputs.plan_b64 }}
+        run: |
+          set -euo pipefail
+          "$PY" -I -X utf8 - <<'PYEOF'
+          import base64, hashlib, json, os, re, sys, time
+          def fail(m): print(f"::error::{m}", file=sys.stderr); sys.exit(2)
+          def emu(s): return re.search(r"wine(?!rr)", s, re.I)
+          def _nd(p):
+              d = {}
+              for k, v in p:
+                  if k in d: fail(f"dup {k!r}")
+                  d[k] = v
+              return d
+          try:
+              env = os.environ
+              lane, repo = env.get("LANE", ""), env.get("GITHUB_REPOSITORY", "").split("/")[-1]
+              if (lane, repo) not in (("windows", "beads"), ("windows", "gascity"), ("nix", "beads")): fail("lane")
+              if env.get("RUNNER_OS") != {"windows": "Windows", "nix": "Linux"}[lane]: fail("runner os")
+              s_re, h_re = r"[0-9a-f]{64}", r"[0-9a-f]{40}"
+              if any(not re.fullmatch(h_re, env.get(k, "")) for k in ("HEAD_SHA", "BASE_SHA", "UPSTREAM_SHA")): fail("sha")
+              if not re.fullmatch(s_re, env.get("PATCH_SHA256", "")): fail("patch sha")
+              if not re.fullmatch(r"[0-9a-f]{12}-[0-9]{10}", env.get("RUN_KEY", "")): fail("run_key")
+              tc = json.loads(env.get("TOOLCHAIN", ""), object_pairs_hook=_nd)
+              if lane == "nix":
+                  if tc != {}: fail("tc keys")
+              else:
+                  if not isinstance(tc, dict) or set(tc) != {"go_version", "go_zip_sha256", "go_bin_sha256"} or not all(isinstance(v, str) for v in tc.values()): fail("tc keys")
+                  if not re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?", tc["go_version"]) or not re.fullmatch(s_re, tc["go_zip_sha256"]) or not re.fullmatch(s_re, tc["go_bin_sha256"]): fail("tc go")
+              if len(env.get("PLAN_B64", "")) > 32000: fail("plan size")
+              plan = json.loads(base64.b64decode(env.get("PLAN_B64", "").encode("ascii"), validate=True).decode("utf-8"), object_pairs_hook=_nd)
+              if not isinstance(plan, dict) or set(plan) - {"files"} != {"schema", "lane", "repo", "commands"} or plan["schema"] != "gc-hostrow-plan/1": fail("plan")
+              if plan["lane"] != lane or plan["repo"] != "gastownhall/" + repo: fail("plan binding")
+              cmds = plan["commands"]
+              if not isinstance(cmds, list) or not 1 <= len(cmds) <= 20: fail("cmds")
+              tok_re, env_re = r"[A-Za-z0-9_./=:$^()|,+@#*\[\]?!-]{1,300}", r"[A-Z][A-Z0-9_]{0,40}"
+              POL = {"PATH", "GOROOT", "GOFLAGS", "GOWORK", "GOENV", "GOEXPERIMENT", "GOTOOLDIR", "GOTOOLCHAIN", "GOCACHE", "GOMODCACHE", "GOTMPDIR"}
+              BAD = ("TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL", "API_KEY")
+              PRE = ("GC_", "BD_", "BEADS_", "ACTIONS_", "GITHUB_", "RUNNER_", "GIT_")
+              # small scripts a command may name as $FILES/<path>; Windows only, written byte for byte by the run step
+              names, raw_total, files = [], 0, plan.get("files", [])
+              if "files" in plan and (lane != "windows" or not isinstance(files, list) or not 1 <= len(files) <= 8): fail("files")
+              for x in files:
+                  if not isinstance(x, dict) or set(x) != {"path", "sha256", "b64"} or not all(isinstance(v, str) for v in x.values()): fail("file keys")
+                  if len(x["path"]) > 120 or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*){0,4}", x["path"]): fail("file path")
+                  raw = base64.b64decode(x["b64"].encode("ascii"), validate=True)
+                  if base64.b64encode(raw).decode("ascii") != x["b64"] or hashlib.sha256(raw).hexdigest() != x["sha256"]: fail("file hash")
+                  if not raw or b"\0" in raw or emu(raw.decode("latin-1")) or emu(x["path"]): fail("file content")
+                  names.append(x["path"]); raw_total += len(raw)
+              low = [n.lower() for n in names]
+              if len(set(low)) != len(low) or any(b.startswith(a + "/") for a in low for b in low) or raw_total > 16384: fail("file set")
+              roles, total = [], 0
+              for c in cmds:
+                  if not isinstance(c, dict) or set(c) - {"expect_first_line"} != {"role", "argv", "env", "timeout_s", "kind"}: fail("cmd keys")
+                  if not isinstance(c["role"], str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,40}", c["role"]): fail("role")
+                  if type(c["timeout_s"]) is not int or not 1 <= c["timeout_s"] <= 2700: fail("timeout_s")
+                  if c["kind"] not in ("go-test", "build", "other"): fail("kind")
+                  if "expect_first_line" in c and (not isinstance(c["expect_first_line"], str) or not 1 <= len(c["expect_first_line"]) <= 300): fail("expect")
+                  roles.append(c["role"]); total += c["timeout_s"]
+                  av, ce = c["argv"], c["env"]
+                  if not isinstance(av, list) or not 1 <= len(av) <= 200 or not all(isinstance(t, str) and re.fullmatch(tok_re, t) for t in av): fail("argv")
+                  heads = ("$GO", "$BASH", "git") if lane == "windows" else ("$NIX", "git")
+                  if av[0] not in heads and not re.fullmatch(r"\$OUT/[A-Za-z0-9_-][A-Za-z0-9_.-]*", av[0]): fail("argv[0]")
+                  if av[0] == "$BASH" and (len(av) < 2 or av[1] not in ["$FILES/" + n for n in names]): fail("script")
+                  if any(emu(t) for t in av) or emu(json.dumps(ce)) or (av[0] == "$GO" and any(re.match(r"--?exec(=|$)", t) for t in av)): fail("emulated run")
+                  if not isinstance(ce, dict) or any(not re.fullmatch(env_re, k) or k in POL or k.startswith(PRE) or any(b in k for b in BAD) or not isinstance(v, str) or not re.fullmatch(tok_re, v) for k, v in ce.items()): fail("cmd env")
+              if len(set(roles)) != len(roles): fail("roles")
+              if total > 4500: fail("total timeout")
+              with open(os.path.join(env["RUNNER_TEMP"], "plan.json"), "w", encoding="utf-8", newline="\n") as f: json.dump(plan, f)
+              now = time.time()
+              with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as f:
+                  f.write(f"start_epoch={int(now)}\nstarted_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))}\n")
+          except Exception as err: fail(f"{type(err).__name__}")
+          PYEOF
+
+      - name: actions/checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ inputs.head_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+          # a partial clone on Windows only: nix reads the repository through libgit2, which may refuse one
+          filter: ${{ inputs.lane == 'windows' && 'blob:none' || '' }}
+
+      - name: verify base and patch
+        id: verify
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+          PATCH_SHA: ${{ inputs.patch_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          filter=()
+          if [ "$LANE" = windows ]; then filter=(--filter=blob:none); fi
+          git fetch --no-tags "${filter[@]}" "https://github.com/gastownhall/${GITHUB_REPOSITORY##*/}.git" "$BASE_SHA" "$UPSTREAM_SHA"
+          if ! git merge-base --is-ancestor "$BASE_SHA" "$UPSTREAM_SHA"; then
+            echo "::error::base not upstream"; echo "GATE_PRE_FAIL=base_not_upstream" >> "$GITHUB_ENV"; exit 0
+          fi
+          if ! git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"; then
+            echo "::error::base not ancestor"; echo "GATE_PRE_FAIL=base_not_ancestor" >> "$GITHUB_ENV"; exit 0
+          fi
+          RUNNER_PATCH=$(git diff --binary --full-index --no-renames --no-ext-diff --no-textconv --no-color -U3 "$BASE_SHA" "$HEAD_SHA" | sha256sum | cut -d' ' -f1)
+          echo "patch_sha_runner=$RUNNER_PATCH" >> "$GITHUB_OUTPUT"
+          if [ "$RUNNER_PATCH" != "$PATCH_SHA" ]; then
+            echo "::error::patch mismatch"; echo "GATE_PRE_FAIL=patch_mismatch" >> "$GITHUB_ENV"; exit 0
+          fi
+
+      - name: go toolchain
+        if: env.GATE_PRE_FAIL == '' && inputs.lane == 'windows'
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          "$PY" -I -X utf8 - <<'PYEOF'
+          import hashlib, io, json, os, shutil, sys, time, urllib.request, zipfile
+          phase, rtemp = "download", os.environ["RUNNER_TEMP"]
+          def pre_fail(what):
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8", newline="\n") as f: f.write(f"GATE_PRE_FAIL=toolchain_{what}\n")
+              print(f"::error::toolchain failure: toolchain_{what}"); sys.exit(0)
+          def fetch(url):
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=300) as r: return r.read()
+                  except Exception:
+                      if i == 2: raise
+                      time.sleep(2)
+          try:
+              tc = json.loads(os.environ["TOOLCHAIN"])
+              mod = f"v0.0.1-go{tc['go_version']}.windows-amd64"
+              gz = fetch(f"https://proxy.golang.org/golang.org/toolchain/@v/{mod}.zip")
+              phase = "zip"
+              zsha = hashlib.sha256(gz).hexdigest()
+              if zsha != tc["go_zip_sha256"]: pre_fail("zip")
+              phase = "unpack"
+              gdir = os.path.join(rtemp, "gotc")
+              with zipfile.ZipFile(io.BytesIO(gz)) as zf:
+                  if any(os.path.isabs(n) or ":" in n or ".." in n.replace("\\", "/").split("/") for n in zf.namelist()): pre_fail("unpack")
+                  zf.extractall(gdir)
+              # a toolchain zip carries every go.mod as _go.mod; the go command restores them on first use, so do the same
+              top = os.path.join(gdir, "golang.org", "toolchain@" + mod)
+              for d, _, fs in os.walk(top):
+                  if "_go.mod" in fs: shutil.copyfile(os.path.join(d, "_go.mod"), os.path.join(d, "go.mod"))
+              if not all(os.path.isfile(os.path.join(top, "src", *x)) for x in (("go.mod",), ("cmd", "go.mod"))): pre_fail("unpack")
+              phase = "binary"
+              gbin = os.path.join(top, "bin", "go.exe")
+              with open(gbin, "rb") as f: bsha = hashlib.sha256(f.read()).hexdigest()
+              if bsha != tc["go_bin_sha256"]: pre_fail("binary")
+              with open(os.path.join(rtemp, "toolchain.json"), "w", encoding="utf-8", newline="\n") as f:
+                  json.dump({"go_zip_sha256_observed": zsha, "go_bin_sha256_observed": bsha}, f)
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8", newline="\n") as f: f.write(f"HOSTROW_TOOL={gbin}\n")
+          except Exception: pre_fail(phase)
+          PYEOF
+
+      - name: nix toolchain
+        if: env.GATE_PRE_FAIL == '' && inputs.lane == 'nix'
+        uses: DeterminateSystems/determinate-nix-action@527f17dd63d2d60d3e5552934bc84b9a33a14d11 # v3, upstream's own pin
+        with:
+          summarize: false
+          diagnostic-endpoint: ""
+
+      - name: run plan
+        if: env.GATE_PRE_FAIL == ''
+        timeout-minutes: 82
+        run: |
+          set -o pipefail
+          rc=0
+          # Git's own bash by path: a lookup by name could find another bash.exe, the one of WSL
+          if [ "$LANE" = windows ]; then HOSTROW_SHROOT=$(cygpath -m /); export HOSTROW_SHROOT; fi
+          stop=$("$PY" -I -c 'import secrets, sys; sys.stdout.write(secrets.token_hex(16))')
+          echo "::stop-commands::$stop"
+          "$PY" -I -X utf8 - <<'PYEOF' || rc=$?
+          import base64, hashlib, json, os, re, shutil, signal, subprocess, sys, time, zlib
+          sys.stdout.reconfigure(newline="\n")
+          CAP = 8 * 1024 * 1024
+          win, rtemp, work = os.name == "nt", os.environ["RUNNER_TEMP"], os.environ["GITHUB_WORKSPACE"]
+          with open(os.path.join(rtemp, "plan.json"), encoding="utf-8") as f: plan = json.load(f)
+          lane = plan["lane"]
+          def pre_fail(word):
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8", newline="\n") as f: f.write(f"GATE_PRE_FAIL={word}\n")
+              print(f"hostrow pre-failure {word}"); sys.exit(0)
+          EXACT = {"GOROOT", "GOFLAGS", "GOWORK", "GOENV", "GOEXPERIMENT", "GOTOOLDIR", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY", "HOSTROW_TOOL", "HOSTROW_SHROOT", "BASH_ENV", "LANE", "PY"}
+          SUBSTRS = ("TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL", "API_KEY")
+          dropped, child = [], {}
+          for k, v in os.environ.items():
+              u = k.upper()
+              if u in EXACT or u.startswith(("GC_", "BD_", "BEADS_", "ACTIONS_")) or any(s in u for s in SUBSTRS): dropped.append(k)
+              else: child[k] = v
+          out = os.path.join(rtemp, "hostrow-out"); os.makedirs(out)
+          logs = os.path.join(rtemp, "hostrow-logs"); os.makedirs(logs)
+          tool = os.environ.get("HOSTROW_TOOL", "") if lane == "windows" else (shutil.which("nix") or "")
+          if not tool or not os.path.isfile(tool): pre_fail("toolchain_binary" if lane == "windows" else "nix_missing")
+          fdir = os.path.join(rtemp, "hostrow-files")
+          for x in plan.get("files", []):
+              fp = os.path.join(fdir, *x["path"].split("/")); os.makedirs(os.path.dirname(fp), exist_ok=True)
+              with open(fp, "wb") as f: f.write(base64.b64decode(x["b64"]))
+          sh = os.path.normpath(os.path.join(os.environ.get("HOSTROW_SHROOT", ""), "bin", "bash.exe"))
+          if any(c["argv"][0] == "$BASH" for c in plan["commands"]) and not (os.path.isabs(sh) and os.path.isfile(sh)): pre_fail("toolchain_bash")
+          pol = {}
+          if lane == "windows":
+              pol = {"GOTOOLCHAIN": "local", "GOWORK": "off", "GOENV": "off", "GOFLAGS": "-mod=readonly"}
+              for name, sub in (("GOCACHE", "go-build"), ("GOMODCACHE", "go-mod"), ("GOTMPDIR", "go-tmp")):
+                  pol[name] = os.path.join(rtemp, "hostrow-cache", sub); os.makedirs(pol[name])
+              pol["PATH"] = os.path.dirname(tool) + os.pathsep + child.get("PATH", "")
+          child.update(pol)
+          smap = {"$OUT": out, "$FILES": fdir, ("$GO" if lane == "windows" else "$NIX"): tool}
+          def subst(t):
+              m = re.match(r"(\$[A-Z]+)(/.*)?$", t)
+              if not m or m.group(1) not in smap: return t
+              return smap[m.group(1)] if not m.group(2) else os.path.normpath(smap[m.group(1)] + m.group(2))
+          def argv_of(av):
+              # a script gets forward slashes: dirname "$0" does not split a backslash path
+              if av[0] == "$BASH": return [sh, "--noprofile", "--norc"] + [subst(t).replace("\\", "/") if t.startswith(("$OUT", "$FILES")) else subst(t) for t in av[1:]]
+              return [subst(t) for t in av]
+          def kill_tree(p):
+              if win: subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+              else:
+                  try: os.killpg(p.pid, signal.SIGKILL)
+                  except ProcessLookupError: pass
+          def execute(argv, env, timeout_s, tag):
+              op, ep = os.path.join(logs, tag + ".out"), os.path.join(logs, tag + ".err")
+              t0, timed_out = time.monotonic(), False
+              with open(op, "wb") as fo, open(ep, "wb") as fe:
+                  try:
+                      p = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=not win)
+                      try: rc = p.wait(timeout=timeout_s)
+                      except subprocess.TimeoutExpired:
+                          timed_out, rc = True, 124
+                          kill_tree(p)
+                          try: p.wait(timeout=60)
+                          except subprocess.TimeoutExpired: pass
+                  except OSError as e: rc = 127; fe.write(f"cannot start: {type(e).__name__}\n".encode("ascii"))
+              dur = round(time.monotonic() - t0, 3)
+              res = []
+              for path in (op, ep):
+                  if os.path.getsize(path) > CAP: pre_fail("receipt_oversize")
+                  with open(path, "rb") as f: res.append(f.read())
+              return rc, timed_out, dur, res[0], res[1]
+          tcp = os.path.join(rtemp, "toolchain.json"); tc = {}
+          if os.path.isfile(tcp):
+              with open(tcp, encoding="utf-8") as f: tc = json.load(f)
+          for k, v in (("user.name", "CI Bot"), ("user.email", "ci@example.com")): subprocess.run(["git", "config", "--global", k, v], check=True)
+          vrc, _, _, vout, _ = execute([tool, "version"] if lane == "windows" else [tool, "--version"], child, 120, "toolversion")
+          tc["version_rc"], tc["version"] = vrc, vout.decode("utf-8", "replace").strip()[:300]
+          records = []
+          def save(complete):
+              tmp, dst = os.path.join(rtemp, "hostrow-records.tmp"), os.path.join(rtemp, "hostrow-records.json")
+              with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                  json.dump({"complete": complete, "records": records, "toolchain": tc, "env_policy": dict(pol, dropped_keys=sorted(dropped))}, f)
+              os.replace(tmp, dst)
+          save(False)
+          def z(b): return base64.b64encode(zlib.compress(b, 9)).decode("ascii")
+          for i, c in enumerate(plan["commands"]):
+              rc, timed_out, dur, so, se = execute(argv_of(c["argv"]), dict(child, **{k: subst(v) for k, v in c["env"].items()}), c["timeout_s"], f"cmd{i}")
+              records.append({"role": c["role"], "argv": c["argv"], "env": c["env"], "rc": rc, "timed_out": timed_out, "duration_s": dur,
+                              "stdout_z": z(so), "stderr_z": z(se), "stdout_bytes": len(so), "stderr_bytes": len(se),
+                              "stdout_sha256": hashlib.sha256(so).hexdigest(), "stderr_sha256": hashlib.sha256(se).hexdigest()})
+              save(False)
+              print(f"hostrow-cmd {c['role']} rc={rc} s={dur}", flush=True)
+          save(True)
+          PYEOF
+          echo "::$stop::"
+          echo "HOSTROW_RC=$rc" >> "$GITHUB_ENV"
+
+      - name: hostrow receipt
+        if: always()
+        timeout-minutes: 10
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+          PATCH_SHA: ${{ inputs.patch_sha256 }}
+          RUN_KEY: ${{ inputs.run_key }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SERVER: ${{ github.server_url }}
+          WF_SHA: ${{ github.workflow_sha }}
+          START_EPOCH: ${{ steps.start.outputs.start_epoch }}
+          STARTED_AT: ${{ steps.start.outputs.started_at }}
+          PATCH_SHA_RUNNER: ${{ steps.verify.outputs.patch_sha_runner }}
+          TOOLCHAIN_INPUT: ${{ inputs.toolchain }}
+          PLAN_B64: ${{ inputs.plan_b64 }}
+        run: |
+          "$PY" -I -X utf8 - <<'PYEOF'
+          import base64, hashlib, json, os, platform, subprocess, sys, time
+          sys.stdout.reconfigure(newline="\n")
+          env, rtemp = os.environ, os.environ["RUNNER_TEMP"]
+          def quiet(fn):
+              try: return fn()
+              except Exception: return None
+          def out_of(argv): return subprocess.run(argv, capture_output=True, timeout=60, stdin=subprocess.DEVNULL).stdout.decode("utf-8", "replace").strip() or None
+          def fs_type():
+              if os.name != "nt": return out_of(["stat", "-f", "-c", "%T", env["GITHUB_WORKSPACE"]])
+              import ctypes
+              buf = ctypes.create_unicode_buffer(64)
+              drive = os.path.splitdrive(env["GITHUB_WORKSPACE"])[0] + "\\"
+              return buf.value if ctypes.windll.kernel32.GetVolumeInformationW(drive, None, 0, None, None, None, buf, 64) else None
+          pre = env.get("GATE_PRE_FAIL") or None
+          now = int(time.time())
+          se = env.get("START_EPOCH", "")
+          records, tc, pol, complete, rf = [], None, None, False, os.path.join(rtemp, "hostrow-records.json")
+          if os.path.isfile(rf):
+              with open(rf, encoding="utf-8") as f: rd = json.load(f)
+              records, tc, pol, complete = rd["records"], rd["toolchain"], rd["env_policy"], rd["complete"] is True
+              if (not complete or env.get("HOSTROW_RC") != "0") and not pre: pre = "run_incomplete"
+          elif not pre: pre = "run_missing"
+          wf_sha, run_id, attempt, repo = env.get("WF_SHA", ""), int(env["RUN_ID"]), int(env["RUN_ATTEMPT"]), env.get("REPO", "")
+          receipt = {
+              "schema": "gc-hostrow-run/1", "lane": env.get("LANE", ""), "repo": repo, "run_key": env.get("RUN_KEY", ""),
+              "head_sha": env.get("HEAD_SHA", ""), "base_sha": env.get("BASE_SHA", ""), "upstream_sha": env.get("UPSTREAM_SHA", ""),
+              "patch_sha256": env.get("PATCH_SHA", ""), "patch_sha256_runner": env.get("PATCH_SHA_RUNNER") or None,
+              "plan_sha256": quiet(lambda: hashlib.sha256(base64.b64decode(env["PLAN_B64"], validate=True)).hexdigest()),
+              "toolchain_input": quiet(lambda: json.loads(env["TOOLCHAIN_INPUT"])), "toolchain": tc,
+              "pre_fail": pre, "complete": complete, "records": records, "env_policy": pol,
+              "runner": {"image_os": env.get("ImageOS"), "image_version": env.get("ImageVersion"), "runner_os": env.get("RUNNER_OS"),
+                         "runner_arch": env.get("RUNNER_ARCH"), "os_build": platform.version() if os.name == "nt" else platform.release(),
+                         "cpus": os.cpu_count(), "autocrlf": quiet(lambda: out_of(["git", "config", "core.autocrlf"])), "workspace_fs": quiet(fs_type)},
+              "run_id": run_id, "run_attempt": attempt, "run_url": f"{env.get('SERVER', '')}/{repo}/actions/runs/{run_id}",
+              "workflow_sha": wf_sha, "started_at": env.get("STARTED_AT", ""),
+              "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "duration_s": now - int(se) if se.isdigit() else None,
+          }
+          def enc(r): return json.dumps(r, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          rbytes = enc(receipt)
+          if len(rbytes) > 1048576:
+              pre = "receipt_oversize"
+              rbytes = enc(dict(receipt, pre_fail=pre, complete=False, records=[]))
+          if pre:
+              with open(env["GITHUB_ENV"], "a", encoding="utf-8", newline="\n") as f: f.write(f"GATE_PRE_FAIL={pre}\n")
+          rb64 = base64.b64encode(rbytes).decode("ascii")
+          if len(rb64) < 4096: print(f"::notice title=gc-hostrow-receipt::{rb64}")
+          else:
+              chunk = 3000
+              parts = (len(rb64) + chunk - 1) // chunk
+              for i in range(1, parts + 1): print(f"gc-hostrow-receipt-part {i}/{parts} {rb64[(i - 1) * chunk : i * chunk]}")
+              m = {"bytes": len(rbytes), "parts": parts, "run_attempt": attempt, "run_id": run_id, "run_key": receipt["run_key"],
+                   "sha256": hashlib.sha256(rbytes).hexdigest(), "transport": "gc-gate-log-v1", "workflow_sha": wf_sha}
+              print(f"::notice title=gc-hostrow-receipt::{base64.b64encode(enc(m)).decode('ascii')}")
+          PYEOF
+
+      - name: result
+        if: always()
+        run: |
+          if [ -n "${GATE_PRE_FAIL:-}" ]; then echo "::error::hostrow lane failed: $GATE_PRE_FAIL"; exit 1; fi
+          exit 0
