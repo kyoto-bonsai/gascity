@@ -115,14 +115,35 @@ jobs:
           PYEOF
 
       - name: actions/checkout
+        if: inputs.lane == 'nix'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           repository: ${{ github.repository }}
           ref: ${{ inputs.head_sha }}
           persist-credentials: false
+          # no partial clone: nix reads the repository through libgit2, which may refuse one
           fetch-depth: 0
-          # a partial clone on Windows only: nix reads the repository through libgit2, which may refuse one
-          filter: ${{ inputs.lane == 'windows' && 'blob:none' || '' }}
+
+      # The action prints every branch and tag name of the fork, and the subject of the commit. The log scan reads a Windows
+      # log strictly, so a name that only looks like a bead id refused a clean run. Here git fetches the one commit with its
+      # history (the next step needs it) and prints no name. A partial clone; no token: the forks are public.
+      - name: windows checkout
+        if: inputs.lane == 'windows'
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+          GCM_INTERACTIVE: Never
+        run: |
+          set -euo pipefail
+          git init -q -b hostrow .
+          git config gc.auto 0
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+          for try in 1 2 3; do
+            if git fetch -q --no-tags --filter=blob:none origin "$HEAD_SHA"; then break; fi
+            if [ "$try" = 3 ]; then echo "::error::fetch failed"; exit 1; fi
+            sleep 10
+          done
+          git checkout -q --detach "$HEAD_SHA"
 
       - name: verify base and patch
         id: verify
@@ -226,7 +247,7 @@ jobs:
           dropped, child = [], {}
           for k, v in os.environ.items():
               u = k.upper()
-              if u in EXACT or u.startswith(("GC_", "BD_", "BEADS_", "ACTIONS_")) or any(s in u for s in SUBSTRS): dropped.append(k)
+              if u in EXACT or (lane == "windows" and u == "GOTMPDIR") or u.startswith(("GC_", "BD_", "BEADS_", "ACTIONS_")) or any(s in u for s in SUBSTRS): dropped.append(k)
               else: child[k] = v
           out = os.path.join(rtemp, "hostrow-out"); os.makedirs(out)
           logs = os.path.join(rtemp, "hostrow-logs"); os.makedirs(logs)
@@ -241,8 +262,11 @@ jobs:
           pol = {}
           if lane == "windows":
               pol = {"GOTOOLCHAIN": "local", "GOWORK": "off", "GOENV": "off", "GOFLAGS": "-mod=readonly"}
-              for name, sub in (("GOCACHE", "go-build"), ("GOMODCACHE", "go-mod"), ("GOTMPDIR", "go-tmp")):
+              # no GOTMPDIR, as upstream: on the runner's D: drive a test's temp folder belongs to another account
+              for name, sub in (("GOCACHE", "go-build"), ("GOMODCACHE", "go-mod")):
                   pol[name] = os.path.join(rtemp, "hostrow-cache", sub); os.makedirs(pol[name])
+              # upstream's Beads workflows set both, so a run sends no usage events
+              if os.environ["GITHUB_REPOSITORY"].endswith("/beads"): pol.update(BD_DISABLE_METRICS="1", BD_DISABLE_EVENT_FLUSH="1")
               pol["PATH"] = os.path.dirname(tool) + os.pathsep + child.get("PATH", "")
           child.update(pol)
           smap = {"$OUT": out, "$FILES": fdir, ("$GO" if lane == "windows" else "$NIX"): tool}
