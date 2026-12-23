@@ -3,6 +3,8 @@
 # Publishes one receipt as the check-run annotation `gc-gate-receipt`. Dispatched only; no secrets.
 # Input lanes (JSON array) starts one job per gate lane (job lane, matrix), each publishing one `gc-gate-lane-receipt`
 # notice; job gate is unchanged.
+# Lane touched-packages runs alone, with job gate skipped: only the Bazel test targets of the packages the patch touches.
+# Its receipt kind is touched-packages-only; it is never a full check and stands in for no other lane.
 
 name: gc-gate
 run-name: "gate ${{ inputs.run_key }}"
@@ -31,6 +33,8 @@ permissions:
 
 jobs:
   gate:
+    # The short lane runs alone, without the full check.
+    if: inputs.lanes != '["touched-packages"]'
     # An explicit image, never a floating label: upstream's unit lane runs on Ubuntu 24.04. On ubuntu-26.04 the
     # LLVM archive's ld.lld cannot load libxml2.so.2, so every Go target fails to build.
     runs-on: ubuntu-24.04
@@ -631,6 +635,12 @@ jobs:
           fi
           case "$LANE" in
             check-docs | test-acceptance | test-integration | bazel-sync) ;;
+            touched-packages)
+              if [[ "$LANES_INPUT" != '["touched-packages"]' ]]; then
+                echo "::error::Lane touched-packages runs alone: $LANES_INPUT"
+                exit 2
+              fi
+              ;;
             *) echo "::error::Invalid lane: $LANE"; exit 2 ;;
           esac
           START_EPOCH=$(date +%s)
@@ -729,6 +739,196 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq tmux lsof openssh-client
 
+      # The targets come from the two commits themselves, never from an input: bin/gatetouched.py derives the same list
+      # on its side and refuses the receipt when the two differ.
+      - name: touched targets
+        if: env.GATE_PRE_FAIL == '' && matrix.lane == 'touched-packages'
+        timeout-minutes: 30
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          python3 - <<'TOUCHED'
+          import json
+          import os
+          import subprocess
+
+          # --- touched-walk v1 begin ---
+          import re
+
+          SAFE_PATH = re.compile(r"[A-Za-z0-9_./+@-]+")
+          SAFE_LABEL = re.compile(r"//[A-Za-z0-9_./+@-]*:[A-Za-z0-9_.+@=/-]+")
+          BUILD_NAMES = ("BUILD.bazel", "BUILD")
+
+
+          class TouchedRefused(Exception):
+              """A named refusal: unsafe-path, unresolved, package-removed, package-no-target, no-target
+              or no-make-target."""
+
+              def __init__(self, code, detail):
+                  super().__init__(code + ": " + detail)
+                  self.code = code
+                  self.detail = detail
+
+
+          def safe_path(path):
+              if not isinstance(path, str) or not SAFE_PATH.fullmatch(path):
+                  return False
+              return not any(part in ("", ".", "..") or part.startswith("-") for part in path.split("/"))
+
+
+          def packages_in(files):
+              out = set()
+              for path in files:
+                  folder, _, name = path.rpartition("/")
+                  if name in BUILD_NAMES:
+                      out.add(folder)
+              return out
+
+
+          def owner_of(path, packages):
+              folder = path.rpartition("/")[0]
+              while True:
+                  if folder in packages:
+                      return folder
+                  if not folder:
+                      return None
+                  folder = folder.rpartition("/")[0]
+
+
+          def go_folders(files):
+              """Folders that hold a Go file Go itself would build (not testdata, _x or .x)."""
+              folders = {path.rpartition("/")[0] for path in files if path.endswith(".go")}
+              return {folder for folder in folders
+                      if not any(part == "testdata" or part[:1] in ("_", ".") for part in folder.split("/"))}
+
+
+          def removed_packages(paths, base_files, head_files):
+              """Packages at base that lost a file to the patch and are no package at head: the Bazel owner of the file, or its
+              Go folder. A moved package is listed at its old place."""
+              base_packages, head_packages = packages_in(base_files), packages_in(head_files)
+              go_gone = go_folders(base_files) - go_folders(head_files)
+              removed = set()
+              for path in paths:
+                  if path in head_files:
+                      continue
+                  owner, folder = owner_of(path, base_packages), path.rpartition("/")[0]
+                  if owner is not None and owner not in head_packages:
+                      removed.add(owner)
+                  if path.endswith(".go") and folder in go_gone:
+                      removed.add(folder)
+              return sorted(removed)
+
+
+          def touched_walk(changed, base_files, head_files, ignored, makefile, bazelrc):
+              if not any(line.startswith("test-bazel-targets:") for line in makefile.splitlines()):
+                  raise TouchedRefused("no-make-target", "the head's Makefile has no test-bazel-targets")
+              if not any(line.startswith("test:fresh ") for line in bazelrc.splitlines()):
+                  raise TouchedRefused("no-make-target", "the head's .bazelrc has no test:fresh config")
+              paths = sorted(set(changed))
+              if not paths:
+                  raise TouchedRefused("no-target", "the patch changes no file")
+              for path in paths:
+                  if not safe_path(path):
+                      raise TouchedRefused("unsafe-path", repr(path))
+              head_files = set(head_files)
+              head_packages, head_go = packages_in(head_files), go_folders(head_files)
+              files = {}
+              removed = removed_packages(paths, base_files, head_files)
+              if removed:
+                  raise TouchedRefused("package-removed", "the patch deletes or moves " + ", ".join("//" + one for one in removed))
+              for path in paths:
+                  for prefix in ignored:
+                      if path == prefix or path.startswith(prefix + "/"):
+                          raise TouchedRefused("unresolved", path + " is under " + prefix + ", which .bazelignore hides")
+                  folder = path.rpartition("/")[0]
+                  if path in head_files and path.endswith(".go") and folder in head_go and folder not in head_packages:
+                      raise TouchedRefused("package-no-target", path + ": its directory has no BUILD file")
+                  owner = owner_of(path, head_packages)
+                  if owner is None:
+                      raise TouchedRefused("unresolved", path + " has no owning package")
+                  files.setdefault(owner, []).append(path)
+              return {"files": files}
+
+
+          def touched_finish(walk, targets_by_package, head_files):
+              go_packages = {path.rpartition("/")[0] for path in head_files if path.endswith(".go")}
+              packages, targets, outside = [], [], []
+              for package in sorted(walk["files"]):
+                  labels = sorted(set(targets_by_package.get(package) or ()))
+                  for label in labels:
+                      if not SAFE_LABEL.fullmatch(label) or not label.startswith("//" + package + ":"):
+                          raise TouchedRefused("unresolved", "target label " + repr(label))
+                  if labels:
+                      packages.append(package)
+                      targets.extend(labels)
+                  elif package in go_packages:
+                      raise TouchedRefused("package-no-target", "//" + package + " holds Go files and has no runnable test target")
+                  else:
+                      outside.extend(walk["files"][package])
+              if not targets:
+                  raise TouchedRefused("no-target", "no touched package has a runnable test target")
+              return {"packages": packages, "targets": sorted(targets), "files_outside": sorted(outside)}
+          # --- touched-walk v1 end ---
+
+
+          def git(*args):
+              return subprocess.run(("git",) + args, check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout
+
+
+          def names(*args):
+              return [name for name in git(*args).split("\0") if name]
+
+
+          def bazel_query(expr, output):
+              done = subprocess.run(["bazel", "query", "--noshow_progress", "--output=" + output, expr],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+              if done.returncode != 0:
+                  raise TouchedRefused("unresolved", "bazel query exit " + str(done.returncode) + ": " + done.stderr[-300:])
+              return done.stdout.splitlines()
+
+
+          def derive(base, head):
+              changed = names("diff", "--name-only", "-z", "--no-renames", base, head)
+              base_files = set(names("ls-tree", "-r", "-z", "--name-only", base))
+              head_files = set(names("ls-tree", "-r", "-z", "--name-only", head))
+              texts = {name: git("show", head + ":" + name) if name in head_files else ""
+                       for name in (".bazelignore", "Makefile", ".bazelrc")}
+              ignored = [line.strip().rstrip("/") for line in texts[".bazelignore"].splitlines()
+                         if line.strip() and not line.strip().startswith("#")]
+              walk = touched_walk(changed, base_files, head_files, ignored, texts["Makefile"], texts[".bazelrc"])
+              scope = "set(" + " ".join("//" + package + ":all" for package in sorted(walk["files"])) + ")"
+              found = [re.fullmatch(r"(\S+_test) rule (//\S+)", line.strip()) for line in bazel_query(scope, "label_kind")]
+              manual = set(bazel_query('attr("tags", "[\\[ ]manual[,\\]]", ' + scope + ")", "label"))
+              by_package = {}
+              for hit in found:
+                  if hit and hit.group(2) not in manual:
+                      by_package.setdefault(hit.group(2)[2:].split(":", 1)[0], []).append(hit.group(2))
+              return touched_finish(walk, by_package, head_files)
+
+
+          try:
+              result = derive(os.environ["BASE_SHA"], os.environ["HEAD_SHA"])
+              result["error"] = None
+          except Exception as error:
+              refused = error if isinstance(error, TouchedRefused) else TouchedRefused(
+                  "unresolved", type(error).__name__ + ": " + str(error))
+              result = {"packages": [], "targets": [], "files_outside": [],
+                        "error": {"code": refused.code, "detail": refused.detail[:600]}}
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "touched.json"), "w", encoding="utf-8") as out:
+              json.dump(result, out, sort_keys=True)
+          if result["error"]:
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
+                  out.write("GATE_PRE_FAIL=touched-" + result["error"]["code"] + "\n")
+              detail = result["error"]["detail"].replace("::", ": :").replace("\r", " ").replace("\n", " ")
+              print("refused " + result["error"]["code"] + ": " + detail)
+          else:
+              with open(os.path.join(os.environ["RUNNER_TEMP"], "targets.txt"), "w", encoding="utf-8") as out:
+                  out.write(" ".join(result["targets"]))
+              for label in result["targets"]:
+                  print("target " + label)
+          TOUCHED
+
       - name: lane run
         id: run
         if: env.GATE_PRE_FAIL == ''
@@ -750,6 +950,9 @@ jobs:
               ;;
             bazel-sync)
               { make bazel-sync BAZEL_SYNC_FLAGS=--config=fork-cache && git diff --exit-code; } 2>&1 | tee "$RUNNER_TEMP/lane.log" || rc=$?
+              ;;
+            touched-packages)
+              make test-bazel-targets BAZEL_FLAGS="$GATE_BAZEL_FLAGS --config=fresh --build_event_json_file=$RUNNER_TEMP/bep.json" BAZEL_TEST_TARGETS="$(cat "$RUNNER_TEMP/targets.txt")" 2>&1 | tee "$RUNNER_TEMP/lane.log" || rc=$?
               ;;
             *)
               rc=2
@@ -792,6 +995,7 @@ jobs:
               "test-acceptance": 'make test-acceptance BAZEL_FLAGS="$GATE_BAZEL_FLAGS --build_event_json_file=$RUNNER_TEMP/bep.json"',
               "test-integration": 'make test-integration BAZEL_FLAGS="$GATE_BAZEL_FLAGS --build_event_json_file=$RUNNER_TEMP/bep.json"',
               "bazel-sync": "make bazel-sync BAZEL_SYNC_FLAGS=--config=fork-cache && git diff --exit-code",
+              "touched-packages": 'make test-bazel-targets BAZEL_FLAGS="$GATE_BAZEL_FLAGS --config=fresh --build_event_json_file=$RUNNER_TEMP/bep.json" BAZEL_TEST_TARGETS="$(cat "$RUNNER_TEMP/targets.txt")"',
           }
           lane_command = COMMANDS.get(lane)
           os.environ["LANE_COMMAND"] = lane_command or ""
@@ -812,6 +1016,10 @@ jobs:
           test_statuses = None
           bep_deadline_hit = False
           bep_deadline = time.monotonic() + 240
+          # touched-packages only: which targets did not build, and which results are not fresh
+          build_failures, build_failures_total = [], 0
+          aborted, aborted_total = [], 0
+          targets_built, cached_targets = set(), []
 
           if os.path.isfile(bep_path):
               targets = 0
@@ -883,10 +1091,33 @@ jobs:
                           if label:
                               test_statuses[label] = status
 
+                      if lane == "touched-packages" and isinstance(event_id.get("actionCompleted"), dict):
+                          action = event.get("action")
+                          if isinstance(action, dict) and action.get("success") is not True \
+                                  and action.get("type") != "TestRunner":
+                              build_failures_total += 1
+                              if len(build_failures) < 50:
+                                  build_failures.append({
+                                      "label": event_id["actionCompleted"].get("label") or action.get("label") or "",
+                                      "type": action.get("type") or "",
+                                      "exit_code": action.get("exitCode"),
+                                  })
+
+                      if lane == "touched-packages" and isinstance(event_id.get("targetCompleted"), dict):
+                          label = event_id["targetCompleted"].get("label") or ""
+                          completed, stopped = event.get("completed"), event.get("aborted")
+                          if isinstance(completed, dict) and completed.get("success") is True:
+                              targets_built.add(label)
+                          if isinstance(stopped, dict):
+                              aborted_total += 1
+                              if len(aborted) < 50:
+                                  aborted.append({"label": label, "reason": str(stopped.get("reason") or "")})
+
               cached = sum(
                   1 for label, runs in test_result_runs.items()
                   if label in test_summary_labels and runs and all(runs)
               )
+              cached_targets = sorted(label for label, runs in test_result_runs.items() if any(runs))
 
               if bep_deadline_hit:
                   counts = None
@@ -949,6 +1180,25 @@ jobs:
               "duration_s": duration_s,
               "disk_free_end_bytes": disk_free_end_bytes,
           }
+
+          if lane == "touched-packages":
+              try:
+                  with open(os.path.join(runner_temp, "touched.json"), "r", encoding="utf-8") as f:
+                      touched = json.load(f)
+              except (OSError, ValueError):
+                  touched = None
+              bep_read = counts is not None
+              receipt.update({
+                  "kind": "touched-packages-only",
+                  "scope": "touched-packages-only",
+                  "touched": touched,
+                  "targets_built": sorted(targets_built) if bep_read else None,
+                  "build_failures": build_failures if bep_read else None,
+                  "build_failures_total": build_failures_total if bep_read else None,
+                  "aborted": aborted if bep_read else None,
+                  "aborted_total": aborted_total if bep_read else None,
+                  "cached_targets": cached_targets if bep_read else None,
+              })
 
           receipt_json = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
           print(receipt_json)
