@@ -929,6 +929,9 @@ jobs:
                   print("target " + label)
           TOUCHED
 
+      # In test-integration, medium tests ask for 4 CPUs (--default_test_resources=cpu=1,4,1,1), more than the
+      # HOST_CPUS*.75 pool holds on a 4-core runner, so Bazel starts each of them only when nothing else is active.
+      # While test-integration runs, a background sampler records system load for the `lane load` step.
       - name: lane run
         id: run
         if: env.GATE_PRE_FAIL == ''
@@ -938,6 +941,57 @@ jobs:
           rc=0
           stop=$(openssl rand -hex 16)
           echo "::stop-commands::$stop"
+          t0=$(date +%s)
+          samples="$RUNNER_TEMP/lane-load.log"
+          halt="$RUNNER_TEMP/lane-sampler.halt"
+          sampler=""
+          prev_cpu_total=""
+          prev_cpu_idle=""
+          rm -f "$halt"
+          lane_sample() {
+            local u="" ni="" sy="" id="" io="" ir="" si="" st="" idle total dt db busy_pct mem_avail swap_free disk_avail load1 oom_kill top
+            : "${t0:=$(date +%s)}"
+            set -- $(awk '/^MemAvailable:/ {a = $2} /^SwapFree:/ {s = $2} END {print a + 0, s + 0}' /proc/meminfo)
+            mem_avail=${1:-0}
+            swap_free=${2:-0}
+            disk_avail=$(df -B1 --output=avail / | tail -1 | tr -d ' ')
+            load1=$(cut -d' ' -f1 /proc/loadavg)
+            read -r _ u ni sy id io ir si st _ < /proc/stat || true
+            if [ -n "$u" ]; then
+              idle=$(( ${id:-0} + ${io:-0} ))
+              total=$(( ${u:-0} + ${ni:-0} + ${sy:-0} + idle + ${ir:-0} + ${si:-0} + ${st:-0} ))
+              if [ -z "${prev_cpu_total:-}" ]; then
+                busy_pct=-1
+              elif [ "$total" -le "$prev_cpu_total" ]; then
+                busy_pct=0
+              else
+                dt=$(( total - prev_cpu_total ))
+                db=$(( dt - (idle - ${prev_cpu_idle:-0}) ))
+                [ "$db" -gt 0 ] || db=0
+                busy_pct=$(( (db * 100 + dt / 2) / dt ))
+                [ "$busy_pct" -le 100 ] || busy_pct=100
+              fi
+              prev_cpu_total=$total
+              prev_cpu_idle=$idle
+            else
+              busy_pct=-1
+            fi
+            oom_kill=$(awk '/^oom_kill / {print $2}' /proc/vmstat)
+            top=$(ps -eo rss=,comm= --sort=-rss | head -1 | awk '{gsub(/[^A-Za-z0-9_.-]/, "", $2); print $1 "/" substr($2, 1, 24)}' || true)
+            echo "gc-lane-sample t=$(( $(date +%s) - t0 )) mem_avail_kb=$mem_avail swap_free_kb=$swap_free disk_avail_b=${disk_avail:-0} load1=${load1:-0} cpu_busy_pct=$busy_pct oom_kill=${oom_kill:-0} top_rss=${top:-0/none}"
+          }
+          if [ "$LANE" = test-integration ]; then
+            ( set +e
+              while [ ! -e "$halt" ]; do
+                lane_sample
+                n=0
+                while [ "$n" -lt 30 ] && [ ! -e "$halt" ]; do
+                  sleep 1
+                  n=$((n + 1))
+                done
+              done ) < /dev/null >> "$samples" 2>&1 &
+            sampler=$!
+          fi
           case "$LANE" in
             check-docs)
               make check-docs BAZEL_FLAGS="$GATE_BAZEL_FLAGS --build_event_json_file=$RUNNER_TEMP/bep.json" 2>&1 | tee "$RUNNER_TEMP/lane.log" || rc=$?
@@ -946,7 +1000,7 @@ jobs:
               make test-acceptance BAZEL_FLAGS="$GATE_BAZEL_FLAGS --build_event_json_file=$RUNNER_TEMP/bep.json" 2>&1 | tee "$RUNNER_TEMP/lane.log" || rc=$?
               ;;
             test-integration)
-              make test-integration BAZEL_FLAGS="$GATE_BAZEL_FLAGS --build_event_json_file=$RUNNER_TEMP/bep.json" 2>&1 | tee "$RUNNER_TEMP/lane.log" || rc=$?
+              make test-integration BAZEL_FLAGS="$GATE_BAZEL_FLAGS --default_test_resources=cpu=1,4,1,1 --build_event_json_file=$RUNNER_TEMP/bep.json" 2>&1 | tee "$RUNNER_TEMP/lane.log" || rc=$?
               ;;
             bazel-sync)
               { make bazel-sync BAZEL_SYNC_FLAGS=--config=fork-cache && git diff --exit-code; } 2>&1 | tee "$RUNNER_TEMP/lane.log" || rc=$?
@@ -958,9 +1012,67 @@ jobs:
               rc=2
               ;;
           esac
+          if [ -n "$sampler" ]; then
+            : > "$halt" || true
+            n=0
+            while kill -0 "$sampler" 2> /dev/null && [ "$n" -lt 100 ]; do
+              sleep 0.1 || true
+              n=$((n + 1))
+            done
+            if kill -0 "$sampler" 2> /dev/null; then
+              kill -KILL "$sampler" 2> /dev/null || true
+            fi
+            wait "$sampler" 2> /dev/null || true
+          fi
           echo "::$stop::"
           echo "LANE_RC=$rc" >> "$GITHUB_ENV"
           echo "lane $LANE exit $rc"
+
+      - name: lane load
+        if: always() && matrix.lane == 'test-integration'
+        timeout-minutes: 2
+        run: |
+          set +e
+          : > "$RUNNER_TEMP/lane-sampler.halt" 2> /dev/null
+          samples="$RUNNER_TEMP/lane-load.log"
+          if [ -f "$samples" ]; then
+            cat "$samples"
+            awk '
+              /^gc-lane-sample / {
+                split("", f)
+                for (i = 2; i <= NF; i++) {
+                  eq = index($i, "=")
+                  if (eq > 0) f[substr($i, 1, eq - 1)] = substr($i, eq + 1)
+                }
+                n++
+                mem = f["mem_avail_kb"] + 0
+                swap = f["swap_free_kb"] + 0
+                load_s = f["load1"]
+                if (load_s == "") load_s = "0"
+                load = load_s + 0
+                cpu = f["cpu_busy_pct"] + 0
+                oom = f["oom_kill"] + 0
+                if (n == 1 || mem < mem_min) mem_min = mem
+                if (n == 1 || swap < swap_min) swap_min = swap
+                if (n == 1 || load > load_max) { load_max = load; load_max_s = load_s }
+                load_sum += load
+                if (cpu != -1) { cpu_sum += cpu; cpu_n++ }
+                if (n == 1) oom_first = oom
+                oom_last = oom
+              }
+              END {
+                if (n == 0) {
+                  print "gc-lane-load samples=0"
+                } else {
+                  printf "gc-lane-load samples=%d mem_avail_kb_min=%d swap_free_kb_min=%d load1_max=%s load1_mean=%.2f cpu_busy_pct_mean=%.1f oom_kill_first=%d oom_kill_last=%d\n",
+                    n, mem_min, swap_min, load_max_s, load_sum / n, (cpu_n > 0 ? cpu_sum / cpu_n : -1), oom_first, oom_last
+                }
+              }
+            ' "$samples"
+          else
+            echo "gc-lane-load samples=0"
+          fi
+          exit 0
 
       - name: lane receipt
         if: always()
@@ -993,7 +1105,7 @@ jobs:
           COMMANDS = {
               "check-docs": 'make check-docs BAZEL_FLAGS="$GATE_BAZEL_FLAGS --build_event_json_file=$RUNNER_TEMP/bep.json"',
               "test-acceptance": 'make test-acceptance BAZEL_FLAGS="$GATE_BAZEL_FLAGS --build_event_json_file=$RUNNER_TEMP/bep.json"',
-              "test-integration": 'make test-integration BAZEL_FLAGS="$GATE_BAZEL_FLAGS --build_event_json_file=$RUNNER_TEMP/bep.json"',
+              "test-integration": 'make test-integration BAZEL_FLAGS="$GATE_BAZEL_FLAGS --default_test_resources=cpu=1,4,1,1 --build_event_json_file=$RUNNER_TEMP/bep.json"',
               "bazel-sync": "make bazel-sync BAZEL_SYNC_FLAGS=--config=fork-cache && git diff --exit-code",
               "touched-packages": 'make test-bazel-targets BAZEL_FLAGS="$GATE_BAZEL_FLAGS --config=fresh --build_event_json_file=$RUNNER_TEMP/bep.json" BAZEL_TEST_TARGETS="$(cat "$RUNNER_TEMP/targets.txt")"',
           }
