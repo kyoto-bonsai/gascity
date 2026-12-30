@@ -1,0 +1,33 @@
+# Temporary: builds on hosted machines. The branch that carries this file is deleted after the run.
+name: hostrow-doltbuild13154
+on:
+  push:
+    branches: [hostrow-doltbuild13154b-20261230]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tuple: [linux-amd64, windows-amd64, darwin-arm64]
+    name: ${{ matrix.tuple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: check the packet
+        run: cd kit && sha256sum -c SHA256SUMS
+      - name: build
+        run: mkdir -p /tmp/out && bash kit/build.sh ${{ matrix.tuple }} 2>&1 | tee /tmp/out/build.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: dolt-${{ matrix.tuple }}
+          path: /tmp/out
+          if-no-files-found: error
