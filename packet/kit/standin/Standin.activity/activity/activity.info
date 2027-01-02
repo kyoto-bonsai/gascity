@@ -1,0 +1,8 @@
+[Activity]
+name = Standin
+activity_version = 1
+license = GPLv3+
+bundle_id = org.example.Standin
+icon = standin
+exec = sugar-activity3 standin.Standin
+summary = own stand-in to rehearse a typing driver

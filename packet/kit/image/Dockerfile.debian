@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# debian:trixie-slim as read from Docker Hub on 2027-01-02
+FROM debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+COPY check-image.sh /opt/check-image.sh
+RUN set -eu; export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      python3-sugar3 python3-carquinyol sugar-session sugar-themes sugar-icon-theme telepathy-mission-control-5 \
+      metacity xvfb xkb-data x11-xkb-utils xdotool at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 gir1.2-rsvg-2.0 \
+      gir1.2-sugarext-1.0 gir1.2-telepathyglib-0.12 gir1.2-pango-1.0 gir1.2-gdkpixbuf-2.0 \
+      python3-gi python3-gi-cairo python3-cairo python3-dbus python3-dateutil python3-decorator python3-six python3-xapian \
+      gsettings-desktop-schemas dbus dbus-daemon dbus-bin librsvg2-common fonts-dejavu-core locales; \
+    localedef -i en_US -f UTF-8 en_US.UTF-8; \
+    localedef -i de_DE -f UTF-8 de_DE.UTF-8; \
+    dpkg-query -W -f '${Package} ${Version}\n' > /opt/packages.txt; \
+    mkdir -p /var/lib/dbus; rm -f /etc/machine-id /var/lib/dbus/machine-id; \
+    dbus-uuidgen > /etc/machine-id; ln -s /etc/machine-id /var/lib/dbus/machine-id; \
+    printf 'tester:x:1000:1000:tester:/tmp/home:/bin/sh\n' >> /etc/passwd; \
+    printf 'tester:x:1000:\n' >> /etc/group; \
+    sh /opt/check-image.sh 3.13

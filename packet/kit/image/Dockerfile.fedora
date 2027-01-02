@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# fedora:44 as read from Docker Hub on 2027-01-02
+FROM fedora@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+COPY check-image.sh /opt/check-image.sh
+RUN set -eu; \
+    dnf -y install --setopt=install_weak_deps=False --setopt=tsflags=nodocs \
+      sugar sugar-toolkit-gtk3 sugar-datastore sugar-artwork telepathy-mission-control telepathy-glib \
+      metacity xorg-x11-server-Xvfb xkbcomp xkeyboard-config xdotool at-spi2-core at-spi2-atk gtk3 librsvg2 gdk-pixbuf2 \
+      python3-gobject python3-cairo python3-dbus python3-dateutil python3-decorator python3-six python3-xapian \
+      gsettings-desktop-schemas dbus-daemon dbus-tools dejavu-sans-fonts glibc-langpack-en glibc-langpack-de; \
+    rpm -qa --qf '%{NAME} %{EVR}\n' | sort > /opt/packages.txt; \
+    mkdir -p /var/lib/dbus; rm -f /etc/machine-id /var/lib/dbus/machine-id; \
+    dbus-uuidgen > /etc/machine-id; ln -s /etc/machine-id /var/lib/dbus/machine-id; \
+    printf 'tester:x:1000:1000:tester:/tmp/home:/bin/sh\n' >> /etc/passwd; \
+    printf 'tester:x:1000:\n' >> /etc/group; \
+    sh /opt/check-image.sh 3.14

@@ -1,0 +1,40 @@
+{
+ "commits": {
+  "base": "17800f571069fffd2ff8995ec1a2fa7bc008c066",
+  "head": "3e35f749128f84fc7d7d1e7b3ba732016912c215",
+  "oldhead": "3fd020e7ccc610dba9aa5cb1f8c797ef468ea84c"
+ },
+ "git_blob_sha1": {
+  "base/parse.py": "a0a2cee8989f3ff128c8a9924956e2eb86d52214",
+  "common/.flake8": "0146a5f3f60cb7f6c5ffbee440739990ffb6d7a3",
+  "common/.gitignore": "58dea053cf8e8eee7824139b8ca07eee30c8d353",
+  "common/COPYING": "10926e87f113fb026c366866d6fa466061562870",
+  "common/NEWS": "e7236fd1fde7275109dd2c35046931d233ede25c",
+  "common/README.md": "8584f87f1d9c975a06ab8fff1e40034c6804d52a",
+  "common/TODO": "fe4d9c5c91ff21df9ffa98c1ff5d3d5515281a0c",
+  "common/activity/Finance-activity.svg": "53665b14d30277acd6119d5f318ea46d36267aa2",
+  "common/activity/activity.info": "7d82acdbe441c37efc2e6362cc70ac8221b39eec",
+  "common/budgetscreen.py": "e1452912b385b734735ae5e7f633e233204280a1",
+  "common/chartscreen.py": "8a5c0e10c0469833924d661cf264eef92666d5e1",
+  "common/colors.py": "7e74b28268ed427cca9e3dd51b7ff0ac9f45c50e",
+  "common/emptypanel.py": "d893155eeffcd238c15111d94a9629fc74e61684",
+  "common/filtertoolitem.py": "2b042db71e8c23d5e03fddd060f2e0c710538feb",
+  "common/finance.py": "d1002adb65b508170fa5f1d3cacecc014468ce8c",
+  "common/helpbutton.py": "97a5342b74e927db7c08c0571889473ee3aaab04",
+  "common/icons/basket.svg": "4316a3a4f77144f2d414fc221d5f9e85e09d972e",
+  "common/icons/budget.svg": "eb7f4afce1ef2fbd411b13428491eda85dcfb73a",
+  "common/icons/calendar.svg": "e90929b3387bcfdf2238ce2882b7adf83fb0eac3",
+  "common/icons/chart.svg": "a4f664b4538595db49ac225b7e7102d6ce6b26e1",
+  "common/icons/help.svg": "4611d8a9bce9a524e3550d1f0447a4e58822b8ac",
+  "common/icons/row-insert-credit.svg": "ef7ec1e7808254858b036ba46a34d246ad651016",
+  "common/icons/row-insert-debit.svg": "4357cdbf0736428ed9be1f3f12be2f5879f9c66e",
+  "common/icons/save-as-data.svg": "723cb85361692ddce696c2c5a71f46e4d1b33624",
+  "common/icons/save-as-image.svg": "365f578134580be7f62dd08a36f13663e43ca50d",
+  "common/icons/transaction.svg": "784e13ce8b149d985b5499e2dae9bb3c7b5aa967",
+  "common/registerscreen.py": "7db255cfaf69e175b0d4ee4e6e8cf36604e2a3e4",
+  "common/setup.py": "e6bce0870445012cd5aefedbebfdf97e152a5c86",
+  "head/parse.py": "66bd187ad1d65240f13eb0b691937c4dffcc2d4f",
+  "oldhead/parse.py": "c3c29ea23ae3098718a0f8494142af1a6e0aa015"
+ },
+ "left_out": "po/ and screenshots/"
+}

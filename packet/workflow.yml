@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: sugar39-hosted-measurement
+on:
+  push:
+    branches:
+      - hostrow-sugar39-20270102
+permissions:
+  contents: read
+jobs:
+  gui:
+    name: gui-${{ matrix.distro }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian, fedora]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check the kit and run the sessions
+        run: |
+          set -euo pipefail
+          python3 -I -B packet/kit/verify.py packet/kit
+          bash packet/kit/host.sh "${{ matrix.distro }}"
+      - name: State after the last row
+        if: always()
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          git status --short | head -20
+          sha256sum packet/kit/SHA256SUMS packet/workflow.yml
+          cat out/status.txt || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: sugar39-gui-${{ matrix.distro }}
+          path: out
+          if-no-files-found: error
+  table:
+    name: table-${{ matrix.os }}-${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        python: ["3.13", "3.14"]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Keep file bytes as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Evaluator table, two repeats
+        run: |
+          set -euo pipefail
+          python -I -B packet/kit/verify.py packet/kit
+          mkdir out
+          python -c "import platform, sys; print(sys.version); print(platform.platform(), platform.machine())" | tee out/versions.txt
+          for r in 1 2; do
+            python -B packet/kit/eval_table.py --sources packet/kit/sources --out "out/table-r$r.json" | tee "out/table-r$r.txt"
+          done
+          cmp out/table-r1.txt out/table-r2.txt && echo "repeats equal" | tee -a out/versions.txt
+      - name: State after the last row
+        if: always()
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          git status --short | head -20
+          python -c "import hashlib; print(hashlib.sha256(open('packet/kit/SHA256SUMS', 'rb').read()).hexdigest(), 'packet/kit/SHA256SUMS')"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: sugar39-table-${{ matrix.os }}-${{ matrix.python }}
+          path: out
+          if-no-files-found: error
